@@ -1,0 +1,39 @@
+server:
+  port: ${PORT:8080}
+
+spring:
+  application:
+    name: tomato-live
+  config:
+    import: optional:file:.env[.properties]
+  threads:
+    virtual:
+      enabled: true # Uses JDK 25 virtual threads for high-concurrency pings & SSE
+  datasource:
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:tomato_live}
+    username: ${DB_USER}
+    password: ${DB_PASSWORD}
+  jpa:
+    hibernate:
+      ddl-auto: validate # Flyway owns schema creation; Hibernate only validates it
+    open-in-view: false  # Best practice: prevents DB connections staying open during HTTP/SSE
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+
+springdoc:
+  swagger-ui:
+    path: /docs # Matches the brief's exact OpenAPI requirement
+
+app:
+  jwt:
+    secret: ${JWT_SECRET}
+    expiration-ms: 86400000 # 24 hours
+  webhook:
+    secret: ${WEBHOOK_SECRET}
+  eval:
+    enabled: ${EVAL_MODE:false}
