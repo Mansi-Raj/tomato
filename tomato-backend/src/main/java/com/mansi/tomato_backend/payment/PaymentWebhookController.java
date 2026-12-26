@@ -3,7 +3,6 @@ package com.mansi.tomato_backend.payment;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.mansi.tomato_backend.common.exception.DomainException;
 import com.mansi.tomato_backend.order.OrderService;
-import com.mansi.tomato_backend.order.OrderStatus;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -81,7 +80,7 @@ public class PaymentWebhookController {
         }
 
         if ("payment.succeeded".equals(payload.type())) {
-            orderService.updateStatus(payload.data().orderId(), OrderStatus.ACCEPTED);
+            orderService.acceptAfterPayment(payload.data().orderId());
         }
 
         return ResponseEntity.ok(new WebhookResponse("processed"));

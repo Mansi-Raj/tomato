@@ -2,6 +2,7 @@ package com.mansi.tomato_backend.order;
 
 import com.mansi.tomato_backend.common.exception.DomainException;
 import com.mansi.tomato_backend.rider.RiderRepository;
+import com.mansi.tomato_backend.tracking.TrackingService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.redis.connection.stream.MapRecord;
@@ -25,6 +26,7 @@ public class OrderService {
     private final RiderRepository riderRepository;
     private final OrderStateMachine stateMachine;
     private final StringRedisTemplate redisTemplate;
+    private final TrackingService trackingService;
 
     public record CreateOrderRequest(
             UUID restaurantId,
@@ -91,14 +93,33 @@ public class OrderService {
         return OrderResponse.from(order);
     }
 
+    // Called by OrderController (POST /api/orders/:id/status)
     @Transactional
     public OrderResponse updateStatus(UUID orderId, OrderStatus targetStatus) {
+        if (targetStatus == OrderStatus.ACCEPTED) {
+            throw new DomainException(
+                    HttpStatus.CONFLICT,
+                    "PAYMENT_REQUIRED",
+                    "Orders can only transition to ACCEPTED after payment succeeds"
+            );
+        }
+        return transitionOrder(orderId, targetStatus);
+    }
+
+    // Called ONLY by PaymentWebhookController after HMAC verification succeeds
+    @Transactional
+    public OrderResponse acceptAfterPayment(UUID orderId) {
+        return transitionOrder(orderId, OrderStatus.ACCEPTED);
+    }
+
+    private OrderResponse transitionOrder(UUID orderId, OrderStatus targetStatus) {
         Order order = orderRepository.findByIdForUpdate(orderId)
                 .orElseThrow(() -> new DomainException(HttpStatus.NOT_FOUND, "ORDER_NOT_FOUND", "Order not found"));
 
         stateMachine.validateTransition(order.getStatus(), targetStatus);
         order.setStatus(targetStatus);
         orderRepository.save(order);
+        trackingService.publishOrderUpdate(order, null, null);
 
         if (targetStatus == OrderStatus.READY) {
             redisTemplate.opsForStream().add(
