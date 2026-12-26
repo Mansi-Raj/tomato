@@ -37,3 +37,6 @@ app:
     secret: ${WEBHOOK_SECRET}
   eval:
     enabled: ${EVAL_MODE:false}
+  gemini:
+    api-key: ${GEMINI_API_KEY:}
+    model: gemini-2.5-flash
