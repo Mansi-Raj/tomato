@@ -28,8 +28,12 @@ public class SecurityConfig {
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(
-                                "/docs", "/docs/**",
-                                "/swagger-ui/**", "/v3/api-docs/**",
+                                "/",
+                                "/docs",
+                                "/docs/**",
+                                "/swagger-ui/**",
+                                "/swagger-ui.html",
+                                "/v3/api-docs/**",
                                 "/api/eval/**",
                                 "/api/payments/webhook"
                         ).permitAll()
