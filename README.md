@@ -1,57 +1,94 @@
-# Tomato Backend — Order Dispatch & Live Tracking Backend (`tamato_backend`)
+# Tomato Live — High-Concurrency Food Delivery Backend
 
-A high-concurrency food delivery backend built with **Java 25**, **Spring Boot 4.2**, **PostgreSQL**, **Redis**, and **LangChain4j**. Designed as a modular monolith handling high-frequency rider location pings, race-safe asynchronous dispatch, real-time SSE order tracking with dynamic ETA, HMAC-verified payment webhooks, and tool-calling AI support.
+A production-grade, modular monolith backend for real-time food delivery order management, asynchronous rider dispatch, live GPS tracking over Server-Sent Events (SSE), HMAC-verified payment webhooks, and tool-calling AI customer support.
 
----
-
-## Architecture Overview
-
-| Module | Tech / Backing Store | Responsibility |
-| :--- | :--- | :--- |
-| **Auth & Security (M1)** | Spring Security + JJWT | Stateless JWT auth for 4 roles (`CUSTOMER`, `RESTAURANT`, `RIDER`, `ADMIN`), Bean Validation (`@Valid`), and one consistent JSON `ApiError` format. |
-| **Order API (M2)** | PostgreSQL + Flyway | Enforces legal order transitions (`PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` / `CANCELLED`) and `Idempotency-Key` deduplication. |
-| **Rider Locations (M3)** | Redis `GEO` + 60s TTL | Ingests 5-second GPS pings into `riders:geo`. Riders silent for 60 seconds automatically expire (`rider:alive:{id}`) and are treated as offline. |
-| **Async Dispatch (M4)** | Redis Streams + PostgreSQL `FOR UPDATE` | `READY` orders publish to `stream:dispatch` (never dispatched inside HTTP). A background worker offers to the nearest online rider (30s timeout). Acceptance uses ordered `PESSIMISTIC_WRITE` locks (`Order` then `Rider`) to guarantee zero double-assignments and strict capacity enforcement. |
-| **Live Tracking (M5)** | Redis Pub/Sub + Spring `SseEmitter` | Streams real-time order status, rider coordinates, and Haversine ETA updates to customers over Server-Sent Events (SSE). |
-| **Payments (M6)** | Raw-body HMAC-SHA256 + PostgreSQL | Verifies `X-Signature` in constant time, deduplicates via `webhook_events`, and is the sole path allowed to transition `PLACED → ACCEPTED`. |
-| **AI Support (M7)** | LangChain4j + Gemini 2.5 Flash | Answers customer queries strictly via `@Tool` calls against live PostgreSQL/Redis state and classifies ops delay reasons. |
-
+**Live Swagger UI / OpenAPI Docs:**  
+https://tomato-production-46b2f3d3.up.railway.app/docs
 ---
 
 ## Tech Stack
 
-- **Runtime:** Java 25 (Virtual Threads enabled)
-- **Framework:** Spring Boot 4.2.x (Web, Data JPA, Data Redis, Security, Validation)
-- **Database:** PostgreSQL 17 + Flyway Migrations
-- **Cache / Geo / Queue / PubSub:** Redis 7
-- **AI Support:** LangChain4j + Google Gemini 2.5 Flash
-- **API Docs:** `springdoc-openapi` (Swagger UI at `/docs`)
-- **Testing:** JUnit 5, MockMvc, Testcontainers (PostgreSQL + Redis)
+| Layer | Technology |
+| :--- | :--- |
+| **Language & Runtime** | Java 25 (JDK 25) |
+| **Framework** | Spring Boot 4.2.x, Spring Security, Spring Data JPA |
+| **Database & Migrations** | PostgreSQL 17, Flyway |
+| **Caching, Geo & Messaging** | Redis 7 (`GEO`, TTL Heartbeats, Redis Streams, Pub/Sub) |
+| **Authentication** | Stateless JWT (`JJWT`, HS512) with RBAC (`CUSTOMER`, `RESTAURANT`, `RIDER`, `ADMIN`) |
+| **AI Support** | LangChain4j + Google Gemini 2.5 Flash (with `@Tool` function calling) |
+| **API Docs** | Springdoc OpenAPI 3 (`/docs`) |
+| **Testing** | JUnit 5, MockMvc, Testcontainers (PostgreSQL + Redis), Python Load Simulator |
+| **Containerization & Hosting** | Multi-stage Docker (`Dockerfile`), Railway |
 
 ---
 
-## Local Setup
+## Architecture & Core Modules (M1–M7)
+
+- **M1 — Auth, RBAC & Unified Errors:** Stateless JWT authentication across 4 roles (`CUSTOMER`, `RESTAURANT`, `RIDER`, `ADMIN`), Bean Validation, and a global `@RestControllerAdvice` returning a consistent `ApiError` JSON structure.
+- **M2 — Order State Machine & Idempotency:** Strict state transitions (`PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED`) protected by an `Idempotency-Key` header to prevent duplicate orders on client retries.
+- **M3 — Real-Time Rider Location & Presence:** 5-second rider GPS pings stored in Redis `GEO` sets with a 60-second TTL heartbeat (`rider:alive:{id}`) for automatic offline detection.
+- **M4 — Async Dispatch & Race-Safe Acceptance:** Orders marked `READY` are pushed to a Redis Stream (`dispatch:orders`). A background `DispatchWorker` finds nearby online riders with available capacity and issues 30-second expiring offers. Concurrent offer acceptance is guarded by PostgreSQL pessimistic row locks (`SELECT ... FOR UPDATE`).
+- **M5 — Live Tracking (SSE) & Dynamic ETA:** Customers stream live order status, rider coordinates, and Haversine-calculated ETA over `GET /api/orders/{id}/track` using Spring `SseEmitter` backed by Redis Pub/Sub (`channel:order:{id}`).
+- **M6 — Payment Webhooks & Payment-Gated Acceptance:** Raw-body constant-time HMAC-SHA256 signature verification (`X-Signature`), exact-once idempotency via `webhook_events`, and a service-level guard blocking direct `PLACED → ACCEPTED` transitions outside of verified payment webhooks (`409 Conflict`).
+- **M7 — Tool-Calling AI Support:** `POST /api/support/ask` uses LangChain4j and Gemini 2.5 Flash with live `@Tool` calls (`getOrderSnapshot`) to ground responses in real-time order state, ETA, and operational delay reasons (with a deterministic fallback if the LLM is unavailable).
+
+---
+
+## Key API Endpoints
+
+| Method | Endpoint | Role / Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/eval/actors` | Public (`EVAL_MODE=true`) | Seeds test customers, restaurants, and riders with JWTs |
+| `POST` | `/api/orders` | `CUSTOMER` | Creates a new order (`Idempotency-Key` required) |
+| `GET` | `/api/orders/{id}` | `CUSTOMER` / `RESTAURANT` / `ADMIN` | Fetches order details and current status |
+| `POST` | `/api/orders/{id}/status` | `RESTAURANT` / `RIDER` | Advances order state (`READY`, `PICKED_UP`, `DELIVERED`) |
+| `GET` | `/api/orders/{id}/track` | `CUSTOMER` | Live SSE stream of order status, rider GPS, and ETA |
+| `POST` | `/api/payments/webhook` | HMAC (`X-Signature`) | Verifies payment webhook and moves order `PLACED → ACCEPTED` |
+| `POST` | `/api/riders/{id}/location` | `RIDER` | Updates rider GPS in Redis `GEO` and refreshes 60s heartbeat |
+| `GET` | `/api/riders/{id}/offers` | `RIDER` | Lists active pending dispatch offers for the rider |
+| `POST` | `/api/riders/{id}/offers/{offerId}/accept` | `RIDER` | Race-safe acceptance of a dispatch offer |
+| `POST` | `/api/support/ask` | `CUSTOMER` | AI support assistant grounded in live order/rider data |
+
+---
+
+## Environment Variables
+
+| Variable | Description | Example / Default |
+| :--- | :--- | :--- |
+| `PORT` | HTTP server port | `8080` |
+| `DB_HOST` | PostgreSQL host | `localhost` |
+| `DB_PORT` | PostgreSQL port | `5432` |
+| `DB_NAME` | PostgreSQL database name | `tomato` |
+| `DB_USER` | PostgreSQL username | `postgres` |
+| `DB_PASSWORD` | PostgreSQL password | `postgres` |
+| `REDIS_HOST` | Redis host | `localhost` |
+| `REDIS_PORT` | Redis port | `6379` |
+| `REDIS_PASSWORD` | Redis password (blank for local) | *(empty)* |
+| `JWT_SECRET` | Random 32+ char secret for HS512 JWT signing | *(required)* |
+| `WEBHOOK_SECRET` | Shared secret for HMAC-SHA256 `X-Signature` | `whsec_aiopen_r2_test` |
+| `EVAL_MODE` | Enables `/api/eval/actors` seeding endpoint | `true` |
+| `GEMINI_API_KEY` | Google AI Studio API key for Gemini 2.5 Flash | *(optional — falls back cleanly)* |
+
+---
+
+## Running Locally
 
 ### Prerequisites
 
-- JDK 25
-- Docker & Docker Compose
-- Python 3.10+ (optional, for the G2 simulator)
+- Docker & Docker Compose (or local PostgreSQL 17 + Redis 7)
+- JDK 25 (if running outside Docker)
 
-### 1. Clone & Configure Environment
+### 1. Clone the Repository
 
 ```bash
-git clone [https://github.com/Mansi-Raj/tamato_backend.git](https://github.com/Mansi-Raj/tamato_backend.git)
-cd tamato_backend
-cp .env.example .env
+git clone [https://github.com/Mansi-Raj/tomato.git](https://github.com/Mansi-Raj/tomato.git)
+cd tomato/tomato-backend
 ```
-
-Update `.env` with your local credentials (never commit `.env`).
 
 ### 2. Start PostgreSQL & Redis
 
 ```bash
-docker compose up -d
+docker compose up -d postgres redis
 ```
 
 ### 3. Run the Application
@@ -60,104 +97,54 @@ docker compose up -d
 ./mvnw spring-boot:run
 ```
 
-Flyway automatically applies `V1__init_schema.sql` on startup.  
-Interactive OpenAPI documentation is available at: **`http://localhost:8080/docs`**
+Swagger UI will be available at `http://localhost:8080/docs`.
 
----
-
-## Environment Variables
-
-| Variable | Required | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `PORT` | No | `8080` | HTTP server port |
-| `DB_HOST` | Yes | `localhost` | PostgreSQL host |
-| `DB_PORT` | Yes | `5432` | PostgreSQL port |
-| `DB_NAME` | Yes | `tomato_live` | PostgreSQL database name |
-| `DB_USER` | Yes | — | PostgreSQL username |
-| `DB_PASSWORD` | Yes | — | PostgreSQL password |
-| `REDIS_HOST` | Yes | `localhost` | Redis host |
-| `REDIS_PORT` | Yes | `6379` | Redis port |
-| `JWT_SECRET` | Yes | — | HS256 signing key (minimum 32 characters) |
-| `WEBHOOK_SECRET` | Yes | `whsec_aiopen_r2_test` | HMAC-SHA256 secret for `POST /api/payments/webhook` |
-| `EVAL_MODE` | No | `false` | Set `true` to enable `POST /api/eval/actors` |
-| `GEMINI_API_KEY` | No | — | Google AI Studio key for LangChain4j (falls back to deterministic tool summary if unset) |
-
----
-
-## API Contract & Test Hooks
-
-| Method | Endpoint | Auth / Role | Description |
-| :--- | :--- | :--- | :--- |
-| `POST` | `/api/eval/actors` | Public (`EVAL_MODE=true`) | Seeds riders, restaurants, and customers near `(lat, lng)` and returns IDs + JWTs |
-| `POST` | `/api/orders` | `CUSTOMER` | Idempotent order creation (requires `Idempotency-Key` header) |
-| `GET` | `/api/orders/:id` | Authenticated | Returns order details including `id`, `status`, `total`, and `riderId` |
-| `POST` | `/api/orders/:id/status` | `RESTAURANT`, `RIDER`, `ADMIN` | Enforces state machine (`PLACED → ACCEPTED` rejected here; webhook only) |
-| `POST` | `/api/payments/webhook` | `X-Signature` HMAC | Verifies `t=<unix>,v1=<hex>` on raw body and transitions `PLACED → ACCEPTED` |
-| `POST` | `/api/riders/:id/location` | `RIDER`, `ADMIN` | Updates Redis GEO + 60s heartbeat + broadcasts live tracking updates |
-| `GET` | `/api/riders/:id/offers` | `RIDER`, `ADMIN` | Returns active pending offers: `{"offers": [{"offer_id", "order_id"}]}` |
-| `POST` | `/api/riders/:id/offers/:offerId/accept` | `RIDER`, `ADMIN` | Row-locked atomic offer acceptance |
-| `GET` | `/api/orders/:id/track` | Authenticated | Real-time SSE tracking stream |
-| `POST` | `/api/support/ask` | Authenticated | Tool-calling AI support + ops delay classification |
-| `GET` | `/docs` | Public | OpenAPI 3 / Swagger UI |
-
----
-
-## Live Tracking (SSE) Protocol
-
-Customers subscribe to real-time order and rider updates over **Server-Sent Events (SSE)**:
-
-- **Endpoint:** `GET /api/orders/{orderId}/track`
-- **Headers:**
-  - `Authorization: Bearer <JWT>`
-  - `Accept: text/event-stream`
-- **Event Name:** `tracking`
-
-Upon connecting, the server immediately emits a current snapshot, followed by live updates whenever the order status changes or the assigned rider sends a 5-second GPS ping.
-
-### Example `curl` Subscription
+### Build & Run with Docker
 
 ```bash
-curl -N -H "Authorization: Bearer <CUSTOMER_JWT>" \
-  http://localhost:8080/api/orders/<ORDER_ID>/track
-```
-
-### Example Event Payload
-
-```text
-event:tracking
-data:{"order_id":"550e8400-e29b-41d4-a716-446655440000","status":"PICKED_UP","rider_lat":12.9724,"rider_lng":77.5958,"eta_seconds":420,"timestamp":"2026-12-27T10:15:30Z"}
+docker build -t tamato-backend:latest .
+docker run -p 8080:8080 --env-file .env tamato-backend:latest
 ```
 
 ---
 
 ## Testing & Load Simulation
 
-### Run All Tests (Unit + MockMvc + G1 Dispatch Race Tests)
+### Automated Test Suite (Unit, MockMvc & G1 Race Tests)
 
-Requires Docker running for Testcontainers (PostgreSQL + Redis):
+Runs `OrderStateMachineTest`, `HmacSignatureVerifierTest`, `EtaCalculatorTest`, `ApiIntegrationTest`, and `DispatchRaceIntegrationTest` (Testcontainers + `CountDownLatch` concurrent offer acceptance):
 
 ```bash
 ./mvnw test
 ```
 
-### Run Fast Unit Tests Only (No Docker)
+### G2 City Load Simulator (200 Orders, 100 Moving Riders)
+
+Simulates 100 riders pinging GPS every 5 seconds and 200 concurrent orders flowing through payment webhooks, async dispatch, and rider acceptance:
 
 ```bash
-./mvnw test -Dtest="*StateMachineTest,*VerifierTest,*EtaCalculatorTest"
-```
-
-### Run G2 City Load Simulator (200 Orders + 100 Moving Riders)
-
-```bash
-pip install httpx
 python scripts/simulate.py
 ```
 
+*(Update `BASE_URL` at the top of `scripts/simulate.py` to test against either `http://localhost:8080` or the live Railway URL.)*
+
 ---
 
-## Docker Build & Run
+## Deployment (Railway)
 
-```bash
-docker build -t tamato-backend .
-docker run --env-file .env -p 8080:8080 tamato-backend
-```
+- **Root Directory:** `/tomato-backend`
+- **Build:** Multi-stage `Dockerfile` (Eclipse Temurin JDK 25 → JRE 25)
+- **Reverse Proxy:** `server.forward-headers-strategy: framework` enabled so Swagger UI generates `https://` requests behind Railway's TLS terminator.
+- **Services:** Spring Boot API + Railway Managed PostgreSQL + Railway Managed Redis.
+
+---
+
+## AI Assistance Disclosure
+
+AI tools (**Google Gemini** and **Claude**) were used as development assistants during this project—specifically for:
+
+- **Debugging & Error Fixing:** Diagnosing compilation errors, Spring Security/Swagger proxy configuration issues, and cloud deployment failures (e.g., Railway Redis/PostgreSQL wiring).
+- **Unblocking & Edge Cases:** Brainstorming solutions when stuck on concurrency edge cases, HMAC-SHA256 webhook verification, and Redis Stream dispatch logic.
+- **Testing & Documentation:** Drafting test scaffolding, load-testing scripts, and refining project documentation.
+
+All architecture decisions, final code integration, local and live end-to-end verification, and deployment were reviewed and validated manually.
